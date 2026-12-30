@@ -234,9 +234,16 @@ MockableKit automatically handles:
 | `String`            | Context-aware text        |
 | `Int` / `Double` / `Float` | Realistic numbers  |
 | `Bool`              | `true` or `false`         |
-| `[String]`          | Array of strings          |
+| `Decimal`           | Realistic numbers         |
+| `Date`              | ISO 8601 date-time        |
+| `UUID` / `URL` / `Data` | Valid UUID, URL, Base64 |
+| `CaseIterable` enum with raw values | One of its cases |
+| `[T]` / `[[T]]`     | Array of any supported type |
+| `[String: T]`       | JSON object               |
 | Nested `Decodable`  | Nested JSON object        |
 | `Optional<T>`       | May be `null` or a value  |
+
+Enums must be `CaseIterable`, because Swift offers no other way to discover their values. A required field with an unreadable type throws `MockableError.unsupportedField`; an optional one is left out and decodes as `nil`. Recursive types such as a tree stop after one level.
 
 ---
 
@@ -249,6 +256,8 @@ do {
     print("Set MockableConfiguration.shared.apiKey first")
 } catch MockableError.apiError(let code, let body) {
     print("API error \(code): \(body)")
+} catch MockableError.unsupportedField(let field) {
+    print("Can't read \(field)")
 } catch MockableError.decodingFailed(let json, let error) {
     print("Bad JSON: \(json)")
     print("Decode error: \(error)")

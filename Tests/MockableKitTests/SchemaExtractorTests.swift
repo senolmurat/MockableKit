@@ -57,6 +57,8 @@ final class SchemaExtractorTests: XCTestCase {
         let itemsField = fields.first { $0.name == "items" }
         XCTAssertNotNil(itemsField)
         XCTAssertEqual(itemsField?.typeName, "[SimpleStruct]")
+        XCTAssertFalse(itemsField?.nestedFields.isEmpty ?? true)
+        XCTAssertTrue(itemsField?.nestedFields.contains(where: { $0.name == "name" }) ?? false)
         
         // Check array nested field
         let nestedItemsField = fields.first { $0.name == "nestedList" }

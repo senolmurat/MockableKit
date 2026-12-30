@@ -21,6 +21,9 @@ public enum MockableError: Error, LocalizedError {
     /// The JSON returned by the LLM couldn't be decoded into your type.
     case decodingFailed(String, Error)
 
+    /// A required field has a type MockableKit can't read, so no later field can be discovered.
+    case unsupportedField(String)
+
     public var errorDescription: String? {
         switch self {
         case .missingAPIKey:
@@ -31,6 +34,8 @@ public enum MockableError: Error, LocalizedError {
             return "[MockableKit] API error \(code): \(body)"
         case .invalidResponse(let message):
             return "[MockableKit] Invalid response: \(message)"
+        case .unsupportedField(let field):
+            return "[MockableKit] Can't read \(field). If it is an enum, make it CaseIterable with raw values. Otherwise make the field optional."
         case .decodingFailed(let json, let error):
             return "[MockableKit] Decoding failed.\nJSON: \(json)\nError: \(error.localizedDescription)"
         }

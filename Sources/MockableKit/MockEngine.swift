@@ -17,30 +17,7 @@ internal class MockEngine {
         configuration: MockableConfiguration,
         cacheEnabled: Bool? = nil
     ) async throws -> T {
-        let schema = extractSchema(from: type)
-        let shouldCache = cacheEnabled ?? configuration.cacheEnabled
-
-        let json = try await resolveJSON(
-            typeName: type.mockContext,
-            schema: schema,
-            count: 1,
-            configuration: configuration,
-            shouldCache: shouldCache
-        )
-
-        if configuration.debugLogging {
-            print("[MockableKit] Generated JSON:\n\(json)")
-        }
-
-        guard let data = json.data(using: .utf8) else {
-            throw MockableError.invalidResponse("Could not convert response to Data")
-        }
-
-        do {
-            return try JSONDecoder().decode(T.self, from: data)
-        } catch {
-            throw MockableError.decodingFailed(json, error)
-        }
+        try await produce(T.self, for: type, count: 1, configuration: configuration, cacheEnabled: cacheEnabled)
     }
 
     func generateArray<T: Mockable>(
@@ -49,79 +26,85 @@ internal class MockEngine {
         configuration: MockableConfiguration,
         cacheEnabled: Bool? = nil
     ) async throws -> [T] {
-        let schema = extractSchema(from: type)
-        let shouldCache = cacheEnabled ?? configuration.cacheEnabled
+        guard count > 0 else { return [] }
+        // A count of 1 asks the LLM for a bare object, not an array.
+        if count == 1 {
+            return [try await generate(for: type, configuration: configuration, cacheEnabled: cacheEnabled)]
+        }
+        return try await produce([T].self, for: type, count: count, configuration: configuration, cacheEnabled: cacheEnabled)
+    }
 
-        let json = try await resolveJSON(
+    // MARK: - Cache-aware Generation
+
+    private func produce<T: Mockable, Output: Decodable>(
+        _ output: Output.Type,
+        for type: T.Type,
+        count: Int,
+        configuration: MockableConfiguration,
+        cacheEnabled: Bool?
+    ) async throws -> Output {
+        let schema = try SchemaExtractor.completeSchema(of: type)
+        let shouldCache = cacheEnabled ?? configuration.cacheEnabled
+        let key = MockCache.buildKey(
             typeName: type.mockContext,
             schema: schema,
             count: count,
-            configuration: configuration,
-            shouldCache: shouldCache
+            locale: configuration.locale,
+            model: configuration.model
         )
 
-        if configuration.debugLogging {
-            print("[MockableKit] Generated JSON:\n\(json)")
-        }
-
-        guard let data = json.data(using: .utf8) else {
-            throw MockableError.invalidResponse("Could not convert response to Data")
-        }
-
-        do {
-            return try JSONDecoder().decode([T].self, from: data)
-        } catch {
-            throw MockableError.decodingFailed(json, error)
-        }
-    }
-
-    // MARK: - Cache-aware JSON Resolution
-
-    private func resolveJSON(
-        typeName: String,
-        schema: [FieldDescriptor],
-        count: Int,
-        configuration: MockableConfiguration,
-        shouldCache: Bool
-    ) async throws -> String {
-        if shouldCache {
-            let key = MockCache.buildKey(
-                typeName: typeName,
-                schema: schema,
-                count: count,
-                locale: configuration.locale,
-                model: configuration.model
-            )
-
-            if let cached = await MockCache.shared.get(key: key) {
-                if configuration.debugLogging {
-                    print("[MockableKit] Cache hit for key: \(key)")
-                }
-                return cached
+        // A cached response that no longer decodes is ignored and replaced.
+        if shouldCache, let cached = await MockCache.shared.get(key: key),
+           let value = try? Self.decode(output, from: cached) {
+            if configuration.debugLogging {
+                print("[MockableKit] Cache hit for key: \(key)")
             }
-
-            let json = try await callLLM(
-                typeName: typeName,
-                schema: schema,
-                count: count,
-                configuration: configuration
-            )
-            await MockCache.shared.set(key: key, value: json)
-            return json
+            return value
         }
 
-        return try await callLLM(
-            typeName: typeName,
+        let json = try await callLLM(
+            typeName: type.mockContext,
             schema: schema,
             count: count,
             configuration: configuration
         )
+        if configuration.debugLogging {
+            print("[MockableKit] Generated JSON:\n\(json)")
+        }
+
+        let value = try Self.decode(output, from: json)
+        // Cache only what decoded, so one bad response can't fail every later call.
+        if shouldCache { await MockCache.shared.set(key: key, value: json) }
+        return value
     }
 
-    // MARK: - Schema Extraction
+    // MARK: - Decoding
 
-    private func extractSchema<T: Mockable>(from type: T.Type) -> [FieldDescriptor] {
-        return SchemaExtractor.extract(from: type)
+    static func decode<Output: Decodable>(_ type: Output.Type, from json: String) throws -> Output {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .custom { decoder in
+            let container = try decoder.singleValueContainer()
+            // JSONDecoder's own default format
+            if let seconds = try? container.decode(Double.self) {
+                return Date(timeIntervalSinceReferenceDate: seconds)
+            }
+            let text = try container.decode(String.self)
+            let formatter = ISO8601DateFormatter()
+            let formats: [ISO8601DateFormatter.Options] = [
+                .withInternetDateTime, [.withInternetDateTime, .withFractionalSeconds], .withFullDate
+            ]
+            for format in formats {
+                formatter.formatOptions = format
+                if let date = formatter.date(from: text) { return date }
+            }
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Not an ISO 8601 date: \(text)")
+        }
+
+        do {
+            return try decoder.decode(type, from: Data(json.utf8))
+        } catch {
+            throw MockableError.decodingFailed(json, error)
+        }
     }
 
     // MARK: - Gemini API Call
@@ -153,23 +136,15 @@ internal class MockEngine {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
-        // Gemini request body format
-        let body: [String: Any] = [
-            "contents": [
-                [
-                    "parts": [
-                        ["text": fullPrompt]
-                    ]
-                ]
-            ],
-            "generationConfig": [
-                "maxOutputTokens": configuration.maxTokens,
-                "temperature": 0.8,        // Some variation so mocks aren't identical
-                "responseMimeType": "application/json" // Ask Gemini to return JSON directly
-            ]
-        ]
-
-        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        request.httpBody = try JSONSerialization.data(withJSONObject: Self.requestBody(
+            prompt: fullPrompt,
+            responseSchema: JSONSchemaBuilder.build(
+                fields: schema,
+                count: count,
+                includePropertyOrdering: configuration.model.contains("2.0")
+            ),
+            maxTokens: configuration.maxTokens
+        ))
 
         let (data, response) = try await URLSession.shared.data(for: request)
 
@@ -189,6 +164,20 @@ internal class MockEngine {
         }
 
         return stripMarkdown(from: text)
+    }
+
+    static func requestBody(prompt: String, responseSchema: [String: Any], maxTokens: Int) -> [String: Any] {
+        [
+            "contents": [["parts": [["text": prompt]]]],
+            "generationConfig": [
+                "maxOutputTokens": maxTokens,
+                "temperature": 0.8,        // Some variation so mocks aren't identical
+                // Google marks this pair as deprecated in favour of `responseFormat`, but
+                // gemini-2.5-flash-lite (our default) ignores the schema there (checked 2026-12-30).
+                "responseMimeType": "application/json",
+                "responseJsonSchema": responseSchema
+            ]
+        ]
     }
 
     // MARK: - Prompt Building
@@ -261,6 +250,15 @@ internal class MockEngine {
             let optional = field.isOptional ? " (optional)" : ""
             var line = "\(indent)- \(field.name): \(field.typeName)\(optional)"
 
+            let value = field.element.first ?? field
+            if !value.allowedValues.isEmpty {
+                line += " (one of: \(value.allowedValues.map { "\($0)" }.joined(separator: ", ")))"
+            } else if let hint = value.hint {
+                line += " (\(hint))"
+            } else if field.isArray, field.element.isEmpty {
+                line += " (always an empty array)"
+            }
+
             if !field.nestedFields.isEmpty {
                 let childIndent = indent + "  "
                 let childLines = renderFields(field.nestedFields, indent: childIndent)
@@ -271,6 +269,131 @@ internal class MockEngine {
         }.joined(separator: "\n")
     }
 
+}
+
+// MARK: - JSON Schema Builder
+
+/// Builds a Gemini-compatible JSON Schema from extracted `FieldDescriptor`s.
+internal enum JSONSchemaBuilder {
+
+    static func build(fields: [FieldDescriptor], count: Int, includePropertyOrdering: Bool) -> [String: Any] {
+        let objectSchema = objectSchema(
+            fields: fields,
+            includePropertyOrdering: includePropertyOrdering
+        )
+
+        if count == 1 {
+            return objectSchema
+        }
+
+        return [
+            "type": "array",
+            "items": objectSchema,
+            "minItems": count,
+            "maxItems": count
+        ]
+    }
+
+    private static func objectSchema(
+        fields: [FieldDescriptor],
+        includePropertyOrdering: Bool
+    ) -> [String: Any] {
+        var properties: [String: Any] = [:]
+        var required: [String] = []
+
+        for field in fields {
+            properties[field.name] = propertySchema(for: field, includePropertyOrdering: includePropertyOrdering)
+            if !field.isOptional {
+                required.append(field.name)
+            }
+        }
+
+        var schema: [String: Any] = [
+            "type": "object",
+            "properties": properties,
+            "additionalProperties": false
+        ]
+
+        if !required.isEmpty {
+            schema["required"] = required
+        }
+
+        if includePropertyOrdering {
+            schema["propertyOrdering"] = fields.map(\.name)
+        }
+
+        return schema
+    }
+
+    private static func propertySchema(
+        for field: FieldDescriptor,
+        includePropertyOrdering: Bool
+    ) -> [String: Any] {
+        var schema = valueSchema(for: field, includePropertyOrdering: includePropertyOrdering)
+        let hint = (field.element.first ?? field).hint.map { ", \($0)" } ?? ""
+        schema["description"] = "Swift \(field.typeName) field named \(field.name)\(hint)"
+        return nullableIfNeeded(schema, isOptional: field.isOptional)
+    }
+
+    private static func valueSchema(
+        for field: FieldDescriptor,
+        includePropertyOrdering: Bool
+    ) -> [String: Any] {
+        if field.isArray {
+            guard let element = field.element.first else {
+                return ["type": "array", "items": ["type": "object"], "maxItems": 0]
+            }
+            var schema: [String: Any] = [
+                "type": "array",
+                "items": valueSchema(for: element, includePropertyOrdering: includePropertyOrdering)
+            ]
+            if element.typeName == "String", field.name.lowercased().contains("tag") {
+                schema["minItems"] = 3
+                schema["maxItems"] = 5
+            } else if !element.nestedFields.isEmpty {
+                schema["minItems"] = 3
+                schema["maxItems"] = 3
+            }
+            return schema
+        }
+
+        if let value = field.nestedFields.first, value.name == FieldDescriptor.anyKey {
+            return [
+                "type": "object",
+                "additionalProperties": valueSchema(for: value, includePropertyOrdering: includePropertyOrdering)
+            ]
+        }
+        if !field.nestedFields.isEmpty {
+            return objectSchema(fields: field.nestedFields, includePropertyOrdering: includePropertyOrdering)
+        }
+
+        guard let type = primitiveJSONType(for: field.wireType ?? field.typeName) else { return ["type": "object"] }
+        var schema: [String: Any] = ["type": type]
+        if !field.allowedValues.isEmpty { schema["enum"] = field.allowedValues }
+        return schema
+    }
+
+    private static func nullableIfNeeded(_ schema: [String: Any], isOptional: Bool) -> [String: Any] {
+        guard isOptional, let type = schema["type"] as? String else { return schema }
+        var copy = schema
+        copy["type"] = [type, "null"]
+        if let values = schema["enum"] as? [Any] { copy["enum"] = values + [NSNull()] }
+        return copy
+    }
+
+    private static func primitiveJSONType(for typeName: String) -> String? {
+        switch typeName {
+        case "Bool": return "boolean"
+        case "Int", "Int8", "Int16", "Int32", "Int64", "UInt", "UInt8", "UInt16", "UInt32", "UInt64":
+            return "integer"
+        case "Double", "Float", "Decimal":
+            return "number"
+        case "String":
+            return "string"
+        default:
+            return nil
+        }
+    }
 }
 
 // MARK: - Gemini Response Models

@@ -57,7 +57,7 @@ internal actor MockCache {
     ) -> String {
         // Sort fields so key is stable regardless of Mirror reflection order
         let schemaString = schema
-            .map { "\($0.name):\($0.typeName):\($0.isOptional)" }
+            .map(signature)
             .sorted()
             .joined(separator: "|")
         let raw = "\(typeName)|\(schemaString)|count=\(count)|locale=\(locale)|model=\(model)"
@@ -66,6 +66,13 @@ internal actor MockCache {
     }
 
     // MARK: - Helpers
+
+    /// Includes nested fields and enum values, so changing either one changes the key.
+    private static func signature(_ field: FieldDescriptor) -> String {
+        let nested = field.nestedFields.map(signature).sorted().joined(separator: ",")
+        let values = (field.element.first ?? field).allowedValues.map { "\($0)" }.joined(separator: ",")
+        return "\(field.name):\(field.typeName):\(field.isOptional){\(nested)}[\(values)]"
+    }
 
     private func cacheURL(for key: String) -> URL? {
         cacheDirectory?.appendingPathComponent("\(key).json")
