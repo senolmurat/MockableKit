@@ -3,7 +3,7 @@
 
 import Foundation
 
-/// Disk-backed cache for Gemini API responses.
+/// Disk-backed cache for LLM responses.
 /// Keyed by a deterministic hash of type name, schema, count, locale, and model.
 /// Cache entries never expire and persist across app launches.
 internal actor MockCache {

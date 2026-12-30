@@ -2,7 +2,7 @@
 
 > Generate mocks in seconds, not minutes.
 
-MockableKit is a Swift package that lets any `Decodable` struct generate realistic mock data using Gemini AI. It reads your struct's field names and types automatically via the `Decodable` protocol, no manual setup per struct, no hand-written JSON fixtures, no maintenance overhead.
+MockableKit is a Swift package that lets any `Decodable` struct generate realistic mock data using Gemini, Claude, or OpenAI. It reads your struct's field names and types automatically via the `Decodable` protocol, no manual setup per struct, no hand-written JSON fixtures, no maintenance overhead.
 
 [![](https://img.shields.io/endpoint?url=https%3A%2F%2Fswiftpackageindex.com%2Fapi%2Fpackages%2Fsenolmurat%2FMockableKit%2Fbadge%3Ftype%3Dswift-versions)](https://swiftpackageindex.com/senolmurat/MockableKit)
 [![Swift 5.9+](https://img.shields.io/badge/Swift-5.9%2B-orange.svg)](https://swift.org)
@@ -33,7 +33,7 @@ Requires **Swift 5.9+** and **Xcode 15+**.
 
 ## How It Works
 
-MockableKit uses a **probe decoder**, a fake `Decoder` that intercepts all `decode(...)` calls when Swift tries to decode your struct. This captures every field name and its Swift type without needing a real JSON payload or a live instance. That schema is sent to Gemini, which returns fitting JSON, and the result is decoded back into your type.
+MockableKit uses a **probe decoder**, a fake `Decoder` that intercepts all `decode(...)` calls when Swift tries to decode your struct. This captures every field name and its Swift type without needing a real JSON payload or a live instance. That schema is sent to the LLM you configured, which returns fitting JSON, and the result is decoded back into your type.
 
 Responses are **cached to disk** by default so repeated calls with the same type, schema, count, locale, and model never hit the API again, making tests and previews fast after the first run.
 
@@ -67,24 +67,39 @@ targets: [
 
 ## Setup
 
-Set your Gemini API key once, best done in your test `setUp()` or `AppDelegate`:
+Pick a provider and set its API key once, best done in your test `setUp()` or `AppDelegate`:
 
 ```swift
 import MockableKit
 
-MockableConfiguration.shared.apiKey = "YOUR_GEMINI_API_KEY"
+MockableConfiguration.shared = MockableConfiguration(provider: .claude, apiKey: "YOUR_ANTHROPIC_API_KEY")
 ```
 
-Get a free key at [aistudio.google.com/app/apikey](https://aistudio.google.com/app/apikey).
+| Provider  | Default model           | Get a key |
+|-----------|-------------------------|-----------|
+| `.gemini` (default) | `gemini-2.5-flash-lite` | [aistudio.google.com](https://aistudio.google.com/app/apikey) |
+| `.claude` | `claude-haiku-5-5`      | [platform.claude.com](https://platform.claude.com/settings/keys) |
+| `.openAI` | `gpt-6-luna`            | [platform.openai.com](https://platform.openai.com/api-keys) |
+
+Google only offers `gemini-2.5-flash-lite` to accounts that already used Gemini 2.5. With a new account, set `model` to a current one such as `gemini-3.5-flash-lite`.
 
 ### Optional settings
 
+`MockableConfiguration` is a struct. Every setting has a default, and you can change any of them later:
+
 ```swift
-MockableConfiguration.shared.model        = "gemini-2.5-flash-lite" // default
-MockableConfiguration.shared.locale       = "English"                // affects names, addresses
-MockableConfiguration.shared.debugLogging = true                     // prints generated JSON
-MockableConfiguration.shared.cacheEnabled = true                     // disk cache on by default
-MockableConfiguration.shared.maxTokens   = 1024                     // max LLM response tokens
+MockableConfiguration.shared.model        = "claude-opus-5-6"  // default: the provider's default model
+MockableConfiguration.shared.locale       = "Turkish"          // default "English"; affects names, addresses
+MockableConfiguration.shared.maxTokens    = 16_000             // default 8192; raise it if the JSON is cut off
+MockableConfiguration.shared.debugLogging = true               // default false; prints generated JSON
+MockableConfiguration.shared.cacheEnabled = false              // default true; disk cache
+```
+
+To use another provider for a single call, pass a configuration to it:
+
+```swift
+let settings = MockableConfiguration(provider: .openAI, apiKey: "YOUR_OPENAI_API_KEY")
+let user = try await User.mock(configuration: settings)
 ```
 
 ---
@@ -174,7 +189,7 @@ final class UserTests: XCTestCase {
 
 ## Cache
 
-MockableKit includes a **disk-backed cache** that stores Gemini responses in the system caches directory under `MockableKit/`. Cache keys are a stable FNV-1a hash of the type name, schema, count, locale, and model, so the key changes automatically whenever any of those inputs change.
+MockableKit includes a **disk-backed cache** that stores LLM responses in the system caches directory under `MockableKit/`. Cache keys are a stable FNV-1a hash of the type name, schema, count, locale, and model, so the key changes automatically whenever any of those inputs change.
 
 ### Behaviour
 
@@ -238,12 +253,14 @@ MockableKit automatically handles:
 | `Date`              | ISO 8601 date-time        |
 | `UUID` / `URL` / `Data` | Valid UUID, URL, Base64 |
 | `CaseIterable` enum with raw values | One of its cases |
-| `[T]` / `[[T]]`     | Array of any supported type |
+| `[T]` / `[[T]]`     | Array of any supported type, including lists of objects inside lists |
 | `[String: T]`       | JSON object               |
 | Nested `Decodable`  | Nested JSON object        |
-| `Optional<T>`       | May be `null` or a value  |
+| `Optional<T>`       | A value; Gemini may also return `null` |
 
 Enums must be `CaseIterable`, because Swift offers no other way to discover their values. A required field with an unreadable type throws `MockableError.unsupportedField`; an optional one is left out and decodes as `nil`. Recursive types such as a tree stop after one level.
+
+Every provider receives a JSON schema of your type. Claude and OpenAI can't enforce one for dictionaries or recursive types, so those types are described in the prompt only.
 
 ---
 
@@ -256,6 +273,8 @@ do {
     print("Set MockableConfiguration.shared.apiKey first")
 } catch MockableError.apiError(let code, let body) {
     print("API error \(code): \(body)")
+} catch MockableError.invalidResponse(let message) {
+    print(message) // e.g. the JSON was cut off: raise maxTokens
 } catch MockableError.unsupportedField(let field) {
     print("Can't read \(field)")
 } catch MockableError.decodingFailed(let json, let error) {
@@ -276,7 +295,8 @@ MockableKit/
 ├── Sources/
 │   └── MockableKit/
 │       ├── MockableKit.swift            # Public protocol + extensions (async & completion)
-│       ├── MockableConfiguration.swift  # API key, model, locale, cache settings
+│       ├── MockableConfiguration.swift  # Settings struct: provider, API key, model, locale, cache
+│       ├── MockableProvider.swift       # Gemini, Claude, and OpenAI requests and responses
 │       ├── MockEngine.swift             # LLM call, prompt building, cache integration
 │       ├── MockCache.swift              # Disk-backed FNV-1a keyed cache
 │       ├── SchemaExtractor.swift        # Probe decoder + field extraction
@@ -291,7 +311,7 @@ MockableKit/
 ## Important Notes
 
 - **Test targets only**, Don't ship MockableKit in your production app target. Add it only to test and preview targets.
-- **API key security**, Never hardcode your key. Use `ProcessInfo.processInfo.environment["GEMINI_API_KEY"]` in CI.
+- **API key security**, Never hardcode your key. Read it from the environment in CI, e.g. `ProcessInfo.processInfo.environment["ANTHROPIC_API_KEY"]`.
 - **Async**, All `async throws` overloads require iOS 13+ with Swift Concurrency back-deployment or a wrapping `Task {}`.
 - **Completion handlers**, The `(Self?) -> Void` overloads are available for all supported platforms and require no concurrency runtime support at the call site.
 - **Thread safety**, `MockCache` is an `actor`; all reads and writes are safe from any thread or task.

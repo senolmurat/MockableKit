@@ -78,18 +78,21 @@ final class SchemaExtractionTests: XCTestCase {
 
 final class MockableKitLiveTests: XCTestCase {
 
-    override func setUp() {
-        super.setUp()
-        // Set your API key here or via environment variable
-        MockableConfiguration.shared.apiKey = ProcessInfo.processInfo.environment["GEMINI_API_KEY"] ?? ""
-        MockableConfiguration.shared.debugLogging = true
+    /// Runs against the first provider whose key is set.
+    override func setUpWithError() throws {
+        let environment = ProcessInfo.processInfo.environment
+        let keys: [(MockableProvider, String)] = [
+            (.gemini, "GEMINI_API_KEY"), (.claude, "ANTHROPIC_API_KEY"), (.openAI, "OPENAI_API_KEY")
+        ]
+        for (provider, name) in keys {
+            guard let key = environment[name], !key.isEmpty else { continue }
+            MockableConfiguration.shared = MockableConfiguration(provider: provider, apiKey: key, debugLogging: true)
+            return
+        }
+        throw XCTSkip("Set GEMINI_API_KEY, ANTHROPIC_API_KEY or OPENAI_API_KEY")
     }
 
     func testGenerateSingleUser() async throws {
-        guard !MockableConfiguration.shared.apiKey.isEmpty else {
-            throw XCTSkip("GEMINI_API_KEY not set")
-        }
-
         let user = try await User.mock()
 
         XCTAssertTrue(user.name?.isEmpty == false, "Name should not be empty")
@@ -104,29 +107,17 @@ final class MockableKitLiveTests: XCTestCase {
     }
 
     func testGenerateMultipleProducts() async throws {
-        guard !MockableConfiguration.shared.apiKey.isEmpty else {
-            throw XCTSkip("GEMINI_API_KEY not set")
-        }
-
         let products = try await Product.mocks(count: 3)
 
         XCTAssertEqual(products.count, 3)
     }
 
     func testCustomMockContext() async throws {
-        guard !MockableConfiguration.shared.apiKey.isEmpty else {
-            throw XCTSkip("GEMINI_API_KEY not set")
-        }
-
         let article = try await Article.mock()
         XCTAssertFalse(article.headline.isEmpty)
     }
 
     func testEveryFieldTypeDecodes() async throws {
-        guard !MockableConfiguration.shared.apiKey.isEmpty else {
-            throw XCTSkip("GEMINI_API_KEY not set")
-        }
-
         let accounts = try await Account.mocks(count: 2, cacheEnabled: false)
         XCTAssertEqual(accounts.count, 2)
         XCTAssertFalse(accounts[0].last.isEmpty)
@@ -136,11 +127,14 @@ final class MockableKitLiveTests: XCTestCase {
     }
 
     func testRecursiveTypeDecodes() async throws {
-        guard !MockableConfiguration.shared.apiKey.isEmpty else {
-            throw XCTSkip("GEMINI_API_KEY not set")
-        }
-
         let node = try await Node.mock(cacheEnabled: false)
         XCTAssertFalse(node.children.isEmpty)
+    }
+
+    func testNestedListsDecode() async throws {
+        let orders = try await Order.mocks(count: 2, cacheEnabled: false)
+        XCTAssertEqual(orders.count, 2)
+        XCTAssertFalse(try XCTUnwrap(orders[0].parcels.first?.lines.first?.labels).isEmpty)
+        XCTAssertFalse(try XCTUnwrap(orders[0].matrix.first).isEmpty)
     }
 }

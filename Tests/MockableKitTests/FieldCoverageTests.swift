@@ -114,17 +114,6 @@ final class FieldCoverageTests: XCTestCase {
         XCTAssertNoThrow(try SchemaExtractor.completeSchema(of: Account.self))
     }
 
-    func testRequestMatchesGeminiFormat() throws {
-        let schema = JSONSchemaBuilder.build(fields: SchemaExtractor.extract(from: Account.self), count: 2, includePropertyOrdering: false)
-        let body = MockEngine.requestBody(prompt: "Hi", responseSchema: schema, maxTokens: 10)
-        XCTAssertTrue(JSONSerialization.isValidJSONObject(body))
-        let contents = body["contents"] as? [[String: Any]]
-        XCTAssertEqual((contents?.first?["parts"] as? [[String: String]])?.first?["text"], "Hi")
-        let config = body["generationConfig"] as? [String: Any]
-        XCTAssertEqual(config?["responseMimeType"] as? String, "application/json")
-        XCTAssertEqual((config?["responseJsonSchema"] as? [String: Any])?["type"] as? String, "array")
-    }
-
     func testDatesDecodeFromTextAndNumbers() throws {
         let dates = try MockEngine.decode([Date].self, from: #"["2026-01-31T09:30:00Z","2026-01-31T09:30:00.000Z","2026-01-31",0]"#)
         XCTAssertEqual(dates[0], dates[1])

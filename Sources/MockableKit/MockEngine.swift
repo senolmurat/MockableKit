@@ -4,7 +4,7 @@
 import Foundation
 
 /// Internal engine that uses Mirror reflection to extract field metadata
-/// and calls the Google Gemini API to generate realistic JSON mock data.
+/// and calls the configured LLM to generate realistic JSON mock data.
 internal class MockEngine {
 
     static let shared = MockEngine()
@@ -107,7 +107,7 @@ internal class MockEngine {
         }
     }
 
-    // MARK: - Gemini API Call
+    // MARK: - LLM Call
 
     private func callLLM(
         typeName: String,
@@ -119,32 +119,20 @@ internal class MockEngine {
             throw MockableError.missingAPIKey
         }
 
-        let fullPrompt = systemPrompt + "\n\n" + buildPrompt(
-            typeName: typeName,
-            schema: schema,
-            count: count,
-            locale: configuration.locale
-        )
-
-        // Gemini REST endpoint: POST with API key as query param
-        let urlString = "https://generativelanguage.googleapis.com/v1beta/models/\(configuration.model):generateContent?key=\(configuration.apiKey)"
-        guard let url = URL(string: urlString) else {
-            throw MockableError.networkError("Invalid Gemini URL")
-        }
-
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-
-        request.httpBody = try JSONSerialization.data(withJSONObject: Self.requestBody(
-            prompt: fullPrompt,
-            responseSchema: JSONSchemaBuilder.build(
-                fields: schema,
+        let provider = configuration.provider
+        let request = try provider.request(
+            system: systemPrompt,
+            prompt: buildPrompt(
+                typeName: typeName,
+                schema: schema,
                 count: count,
-                includePropertyOrdering: configuration.model.contains("2.0")
+                locale: configuration.locale,
+                wrapsList: provider.wrapsLists
             ),
-            maxTokens: configuration.maxTokens
-        ))
+            fields: schema,
+            count: count,
+            configuration: configuration
+        )
 
         let (data, response) = try await URLSession.shared.data(for: request)
 
@@ -157,27 +145,14 @@ internal class MockEngine {
             throw MockableError.apiError(httpResponse.statusCode, body)
         }
 
-        let decoded = try JSONDecoder().decode(GeminiResponse.self, from: data)
-
-        guard let text = decoded.candidates.first?.content.parts.first?.text else {
-            throw MockableError.invalidResponse("Empty content from Gemini API")
-        }
-
-        return stripMarkdown(from: text)
+        let text = try provider.text(from: data)
+        return count == 1 ? stripMarkdown(from: text) : Self.listJSON(in: text)
     }
 
-    static func requestBody(prompt: String, responseSchema: [String: Any], maxTokens: Int) -> [String: Any] {
-        [
-            "contents": [["parts": [["text": prompt]]]],
-            "generationConfig": [
-                "maxOutputTokens": maxTokens,
-                "temperature": 0.8,        // Some variation so mocks aren't identical
-                // Google marks this pair as deprecated in favour of `responseFormat`, but
-                // gemini-2.5-flash-lite (our default) ignores the schema there (checked 2026-12-30).
-                "responseMimeType": "application/json",
-                "responseJsonSchema": responseSchema
-            ]
-        ]
+    /// The outermost JSON array in `text`, which drops an `{"items": ...}` wrapper or a code fence.
+    static func listJSON(in text: String) -> String {
+        guard let start = text.firstIndex(of: "["), let end = text.lastIndex(of: "]"), start < end else { return text }
+        return String(text[start...end])
     }
 
     // MARK: - Prompt Building
@@ -196,7 +171,7 @@ internal class MockEngine {
         """
     }
 
-    private func buildPrompt(typeName: String, schema: [FieldDescriptor], count: Int, locale: String) -> String {
+    private func buildPrompt(typeName: String, schema: [FieldDescriptor], count: Int, locale: String, wrapsList: Bool) -> String {
         let fieldsDescription = renderFields(schema, indent: "  ")
 
         if count == 1 {
@@ -218,7 +193,9 @@ internal class MockEngine {
             Schema:
             \(fieldsDescription)
 
-            Return only a JSON array of \(count) objects.
+            \(wrapsList
+                ? "Return only a JSON object whose \"items\" array holds the \(count) objects."
+                : "Return only a JSON array of \(count) objects.")
             """
         }
     }
@@ -273,7 +250,7 @@ internal class MockEngine {
 
 // MARK: - JSON Schema Builder
 
-/// Builds a Gemini-compatible JSON Schema from extracted `FieldDescriptor`s.
+/// Builds a JSON Schema from extracted `FieldDescriptor`s.
 internal enum JSONSchemaBuilder {
 
     static func build(fields: [FieldDescriptor], count: Int, includePropertyOrdering: Bool) -> [String: Any] {
@@ -292,6 +269,50 @@ internal enum JSONSchemaBuilder {
             "minItems": count,
             "maxItems": count
         ]
+    }
+
+    /// Rewrites `schema` for Claude and OpenAI, whose strict modes need an object root and every field required.
+    /// Optional fields lose `null` and always get a value: Claude caps nullable fields at 16 on some models.
+    /// Returns `nil` for what strict mode can't express: dictionaries and arrays that must stay empty.
+    static func strict(_ schema: [String: Any], keepArrayBounds: Bool) -> [String: Any]? {
+        guard schema["type"] as? String == "array" else {
+            return strictValue(schema, keepArrayBounds: keepArrayBounds)
+        }
+        return strictValue(
+            ["type": "object", "properties": ["items": schema]],
+            keepArrayBounds: keepArrayBounds
+        )
+    }
+
+    private static func strictValue(_ schema: [String: Any], keepArrayBounds: Bool) -> [String: Any]? {
+        var result = schema
+        if let types = schema["type"] as? [String] { result["type"] = types.first }
+        if let values = schema["enum"] as? [Any] { result["enum"] = values.filter { !($0 is NSNull) } }
+
+        switch result["type"] as? String {
+        case "array":
+            guard schema["maxItems"] as? Int != 0,
+                  let items = schema["items"] as? [String: Any],
+                  let strictItems = strictValue(items, keepArrayBounds: keepArrayBounds) else { return nil }
+            result["items"] = strictItems
+            if !keepArrayBounds {
+                result["minItems"] = nil
+                result["maxItems"] = nil
+            }
+        case "object":
+            guard let properties = schema["properties"] as? [String: [String: Any]] else { return nil }
+            var strictProperties: [String: Any] = [:]
+            for (name, property) in properties {
+                guard let value = strictValue(property, keepArrayBounds: keepArrayBounds) else { return nil }
+                strictProperties[name] = value
+            }
+            result["properties"] = strictProperties
+            result["required"] = properties.keys.sorted()
+            result["additionalProperties"] = false
+        default:
+            break
+        }
+        return result
     }
 
     private static func objectSchema(
@@ -393,23 +414,5 @@ internal enum JSONSchemaBuilder {
         default:
             return nil
         }
-    }
-}
-
-// MARK: - Gemini Response Models
-
-private struct GeminiResponse: Decodable {
-    let candidates: [Candidate]
-
-    struct Candidate: Decodable {
-        let content: Content
-    }
-
-    struct Content: Decodable {
-        let parts: [Part]
-    }
-
-    struct Part: Decodable {
-        let text: String
     }
 }
