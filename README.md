@@ -47,13 +47,13 @@ MockableKit is distributed exclusively via Swift Package Manager (SPM). CocoaPod
 
 1. In Xcode: **File → Add Package Dependencies**
 2. Enter `https://github.com/senolmurat/MockableKit`
-3. Add `MockableKit` to your **test target** (not your app target)
+3. Add `MockableKit` to your **test target**. To use it in SwiftUI previews, also add it to the target that contains them, and keep the calls inside `#if DEBUG`
 
 Or add to `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/senolmurat/MockableKit", from: "1.0.0")
+    .package(url: "https://github.com/senolmurat/MockableKit", from: "2.0.0")
 ],
 targets: [
     .testTarget(
@@ -77,11 +77,9 @@ MockableConfiguration.shared = MockableConfiguration(provider: .claude, apiKey: 
 
 | Provider  | Default model           | Get a key |
 |-----------|-------------------------|-----------|
-| `.gemini` (default) | `gemini-2.5-flash-lite` | [aistudio.google.com](https://aistudio.google.com/app/apikey) |
+| `.gemini` (default) | `gemini-3.5-flash-lite` | [aistudio.google.com](https://aistudio.google.com/app/apikey) |
 | `.claude` | `claude-haiku-5-5`      | [platform.claude.com](https://platform.claude.com/settings/keys) |
 | `.openAI` | `gpt-6-luna`            | [platform.openai.com](https://platform.openai.com/api-keys) |
-
-Google only offers `gemini-2.5-flash-lite` to accounts that already used Gemini 2.5. With a new account, set `model` to a current one such as `gemini-3.5-flash-lite`.
 
 ### Optional settings
 
@@ -140,38 +138,39 @@ let users = try await User.mocks(count: 5)
 Use the completion-based overloads when you're in a synchronous context or targeting iOS 13 where structured concurrency may not be available in all call sites:
 
 ```swift
-// Single instance, completion receives Self? (nil on failure)
-User.mock { user in
-    guard let user else { return }
-    self.currentUser = user
+// Single instance, completion receives Result<User, Error>
+User.mock { result in
+    switch result {
+    case .success(let user): self.currentUser = user
+    case .failure(let error): print(error.localizedDescription)
+    }
 }
 
-// Multiple instances, completion receives [Self]? (nil on failure)
-User.mocks(count: 5) { users in
-    guard let users else { return }
-    self.userList = users
-}
-
-// Per-call cache control
-User.mock(cacheEnabled: false) { user in
-    // Always fetches fresh data, ignoring the global cacheEnabled setting
-    self.currentUser = user
+// Multiple instances, completion receives Result<[User], Error>
+User.mocks(count: 5) { result in
+    self.userList = (try? result.get()) ?? []
 }
 ```
 
-> **Note:** The completion is called on an arbitrary background thread. Dispatch to the main queue if you're updating UI.
+> **Note:** The completion is called on the main thread.
 
 ### 4. Use in SwiftUI Previews
 
 ```swift
-struct UserCard_Previews: PreviewProvider {
-    static var previews: some View {
-        AsyncPreviewWrapper {
-            let user = try await User.mock()
-            return UserCard(user: user)
+#if DEBUG
+private struct UserCardPreview: View {
+    @State private var user: User?
+
+    var body: some View {
+        Group {
+            if let user { UserCard(user: user) } else { ProgressView() }
         }
+        .task { user = try? await User.mock() }   // iOS 15+
     }
 }
+
+#Preview { UserCardPreview() }
+#endif
 ```
 
 ### 5. Use in XCTest
@@ -209,8 +208,8 @@ MockableConfiguration.shared.cacheEnabled = false
 ```swift
 let freshUser = try await User.mock(cacheEnabled: false)
 
-User.mock(cacheEnabled: false) { user in
-    self.currentUser = user
+User.mock(cacheEnabled: false) { result in
+    self.currentUser = try? result.get()
 }
 ```
 
@@ -220,6 +219,25 @@ User.mock(cacheEnabled: false) { user in
 // Deletes all cached responses from disk
 MockableConfiguration.clearCache()
 ```
+
+---
+
+## Recorded Mocks
+
+The cache lives on one machine. To give your whole team and CI the same data without an API key, save the responses in your project and commit them:
+
+```swift
+// In Tests/YourAppTests/SomeTests.swift: saves to Tests/MockRecordings
+MockableConfiguration.shared.recordingsDirectory = URL(fileURLWithPath: #filePath)
+    .deletingLastPathComponent()
+    .deletingLastPathComponent()
+    .appendingPathComponent("MockRecordings")
+```
+
+- Run once with a key to create the files, such as `User_1_mock_<hash>.json`. Later runs read them and need no key or network.
+- The LLM is called again only when the type, `mockContext`, count, or locale changes. The provider and model don't matter.
+- Delete a file to record it again. `clearCache()` doesn't touch recordings, and `cacheEnabled: false` skips them.
+- This works on macOS and in simulators. A physical device can't reach your project folder.
 
 ---
 
@@ -266,6 +284,8 @@ Every provider receives a JSON schema of your type. Claude and OpenAI can't enfo
 
 ## Error Handling
 
+Requests that hit a rate limit or an overloaded service (429, 503, 529) are retried up to two times.
+
 ```swift
 do {
     let user = try await User.mock()
@@ -310,10 +330,10 @@ MockableKit/
 
 ## Important Notes
 
-- **Test targets only**, Don't ship MockableKit in your production app target. Add it only to test and preview targets.
+- **Debug only**, Don't ship MockableKit calls or your API key in a release build. Use it in tests and previews.
 - **API key security**, Never hardcode your key. Read it from the environment in CI, e.g. `ProcessInfo.processInfo.environment["ANTHROPIC_API_KEY"]`.
 - **Async**, All `async throws` overloads require iOS 13+ with Swift Concurrency back-deployment or a wrapping `Task {}`.
-- **Completion handlers**, The `(Self?) -> Void` overloads are available for all supported platforms and require no concurrency runtime support at the call site.
+- **Completion handlers**, The `(Result<Self, Error>) -> Void` overloads are available for all supported platforms and require no concurrency runtime support at the call site.
 - **Thread safety**, `MockCache` is an `actor`; all reads and writes are safe from any thread or task.
 
 ---

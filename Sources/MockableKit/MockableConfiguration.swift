@@ -45,6 +45,11 @@ public struct MockableConfiguration: Equatable, Sendable {
     /// Set to `false` to always request fresh data.
     public var cacheEnabled: Bool
 
+    /// A folder in your project where responses are saved instead of the system cache.
+    /// Commit it, and tests get the same data on every machine without an API key.
+    /// The LLM is called only when a type, count, or locale has no saved response yet.
+    public var recordingsDirectory: URL?
+
     /// - Parameter model: `nil` uses the provider's default model.
     public init(
         provider: MockableProvider = .gemini,
@@ -53,7 +58,8 @@ public struct MockableConfiguration: Equatable, Sendable {
         maxTokens: Int = 8192,
         locale: String = "English",
         debugLogging: Bool = false,
-        cacheEnabled: Bool = true
+        cacheEnabled: Bool = true,
+        recordingsDirectory: URL? = nil
     ) {
         self.provider = provider
         self.apiKey = apiKey
@@ -62,11 +68,12 @@ public struct MockableConfiguration: Equatable, Sendable {
         self.locale = locale
         self.debugLogging = debugLogging
         self.cacheEnabled = cacheEnabled
+        self.recordingsDirectory = recordingsDirectory
     }
 
     // MARK: - Cache Management
 
-    /// Removes all cached mock responses from disk.
+    /// Removes all cached mock responses from disk. Leaves `recordingsDirectory` alone.
     /// Call this when you want to force fresh data on the next `mock()` / `mocks()` call.
     public static func clearCache() {
         Task {

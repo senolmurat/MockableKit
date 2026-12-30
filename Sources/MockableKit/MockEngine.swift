@@ -45,16 +45,23 @@ internal class MockEngine {
     ) async throws -> Output {
         let schema = try SchemaExtractor.completeSchema(of: type)
         let shouldCache = cacheEnabled ?? configuration.cacheEnabled
-        let key = MockCache.buildKey(
+        let recordings = configuration.recordingsDirectory
+        var key = MockCache.buildKey(
             typeName: type.mockContext,
             schema: schema,
             count: count,
             locale: configuration.locale,
-            model: configuration.model
+            // Recordings must match on machines that use another provider or none.
+            model: recordings == nil ? configuration.model : ""
         )
+        if recordings != nil {
+            // A readable name, so a recording is easy to find and delete.
+            let name = String(describing: type).filter { $0.isLetter || $0.isNumber }
+            key = "\(name)_\(count)_\(key)"
+        }
 
         // A cached response that no longer decodes is ignored and replaced.
-        if shouldCache, let cached = await MockCache.shared.get(key: key),
+        if shouldCache, let cached = await MockCache.shared.get(key: key, in: recordings),
            let value = try? Self.decode(output, from: cached) {
             if configuration.debugLogging {
                 print("[MockableKit] Cache hit for key: \(key)")
@@ -74,7 +81,13 @@ internal class MockEngine {
 
         let value = try Self.decode(output, from: json)
         // Cache only what decoded, so one bad response can't fail every later call.
-        if shouldCache { await MockCache.shared.set(key: key, value: json) }
+        if shouldCache {
+            do {
+                try await MockCache.shared.set(key: key, value: json, in: recordings)
+            } catch where recordings == nil {
+                // The system cache is only a shortcut; a recording that can't be saved must be reported.
+            }
+        }
         return value
     }
 
@@ -134,11 +147,7 @@ internal class MockEngine {
             configuration: configuration
         )
 
-        let (data, response) = try await URLSession.shared.data(for: request)
-
-        guard let httpResponse = response as? HTTPURLResponse else {
-            throw MockableError.networkError("Invalid response type")
-        }
+        let (data, httpResponse) = try await Self.send(request)
 
         guard httpResponse.statusCode == 200 else {
             let body = String(data: data, encoding: .utf8) ?? ""
@@ -147,6 +156,33 @@ internal class MockEngine {
 
         let text = try provider.text(from: data)
         return count == 1 ? stripMarkdown(from: text) : Self.listJSON(in: text)
+    }
+
+    /// Sends `request`, and again up to two times while the service is rate limited or overloaded.
+    private static func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        var attempt = 0
+        while true {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let httpResponse = response as? HTTPURLResponse else {
+                throw MockableError.networkError("Invalid response type")
+            }
+            guard attempt < 2, let delay = retryDelay(
+                status: httpResponse.statusCode,
+                retryAfter: httpResponse.value(forHTTPHeaderField: "Retry-After"),
+                attempt: attempt
+            ) else {
+                return (data, httpResponse)
+            }
+            attempt += 1
+            try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+        }
+    }
+
+    /// Seconds to wait before trying again, or `nil` when it wouldn't help soon.
+    static func retryDelay(status: Int, retryAfter: String?, attempt: Int) -> Double? {
+        guard [429, 503, 529].contains(status) else { return nil }
+        guard let seconds = retryAfter.flatMap(Double.init) else { return Double(1 << attempt) }
+        return (0...10).contains(seconds) ? seconds : nil
     }
 
     /// The outermost JSON array in `text`, which drops an `{"items": ...}` wrapper or a code fence.

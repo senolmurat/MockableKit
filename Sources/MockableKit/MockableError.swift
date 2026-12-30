@@ -27,7 +27,7 @@ public enum MockableError: Error, LocalizedError {
     public var errorDescription: String? {
         switch self {
         case .missingAPIKey:
-            return "[MockableKit] API key not set. Set MockableConfiguration.shared.apiKey before calling .mock()."
+            return "[MockableKit] API key not set, and no saved response matches this call. Set MockableConfiguration.shared.apiKey before calling .mock()."
         case .networkError(let message):
             return "[MockableKit] Network error: \(message)"
         case .apiError(let code, let body):

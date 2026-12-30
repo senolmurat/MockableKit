@@ -15,7 +15,7 @@ public enum MockableProvider: String, CaseIterable, Sendable {
     /// The model used when `MockableConfiguration.model` isn't set.
     public var defaultModel: String {
         switch self {
-        case .gemini: return "gemini-2.5-flash-lite"
+        case .gemini: return "gemini-3.5-flash-lite"
         case .claude: return "claude-haiku-5-5"
         case .openAI: return "gpt-6-luna"
         }
@@ -57,7 +57,7 @@ extension MockableProvider {
                     "maxOutputTokens": configuration.maxTokens,
                     "temperature": 0.8,        // Some variation so mocks aren't identical
                     // Google marks this pair as deprecated in favour of `responseFormat`, but
-                    // gemini-2.5-flash-lite (our default) ignores the schema there (checked 2026-12-30).
+                    // gemini-2.5-flash-lite ignores the schema there (checked 2026-12-30).
                     "responseMimeType": "application/json",
                     "responseJsonSchema": schema
                 ] as [String: Any]
