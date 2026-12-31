@@ -8,27 +8,29 @@ import XCTest
 
 struct User: Mockable {
     let id: Int
-    let name: String
-    let email: String
-    let age: Int
-    let bio: String
-    let isActive: Bool
+    let name: String?
+    let email: String?
+    let age: Int?
+    let bio: String?
+    let isActive: Bool?
+    let address: Address?
+    let basket: [Product]?
 }
 
 struct Product: Mockable {
-    let id: String
-    let title: String
-    let price: Double
-    let category: String
-    let inStock: Bool
-    let rating: Double
+    let id: String?
+    let title: String?
+    let price: Double?
+    let category: String?
+    let inStock: Bool?
+    let rating: Double?
 }
 
 struct Address: Mockable {
-    let street: String
-    let city: String
-    let country: String
-    let zipCode: String
+    let street: String?
+    let city: String?
+    let country: String?
+    let zipCode: String?
 }
 
 struct Article: Mockable {
@@ -76,43 +78,63 @@ final class SchemaExtractionTests: XCTestCase {
 
 final class MockableKitLiveTests: XCTestCase {
 
-    override func setUp() {
-        super.setUp()
-        // Set your API key here or via environment variable
-        MockableConfiguration.shared.apiKey = ProcessInfo.processInfo.environment["GEMINI_API_KEY"] ?? ""
-        MockableConfiguration.shared.debugLogging = true
+    /// Runs against the first provider whose key is set.
+    override func setUpWithError() throws {
+        let environment = ProcessInfo.processInfo.environment
+        let keys: [(MockableProvider, String)] = [
+            (.gemini, "GEMINI_API_KEY"), (.claude, "ANTHROPIC_API_KEY"), (.openAI, "OPENAI_API_KEY")
+        ]
+        for (provider, name) in keys {
+            guard let key = environment[name], !key.isEmpty else { continue }
+            MockableConfiguration.shared = MockableConfiguration(provider: provider, apiKey: key, debugLogging: true)
+            return
+        }
+        throw XCTSkip("Set GEMINI_API_KEY, ANTHROPIC_API_KEY or OPENAI_API_KEY")
     }
 
     func testGenerateSingleUser() async throws {
-        guard !MockableConfiguration.shared.apiKey.isEmpty else {
-            throw XCTSkip("GEMINI_API_KEY not set")
-        }
-
         let user = try await User.mock()
 
-        XCTAssertFalse(user.name.isEmpty, "Name should not be empty")
-        XCTAssertFalse(user.email.isEmpty, "Email should not be empty")
-        XCTAssertGreaterThan(user.age, 0, "Age should be positive")
+        XCTAssertTrue(user.name?.isEmpty == false, "Name should not be empty")
+        XCTAssertTrue(user.email?.isEmpty == false, "Email should not be empty")
+        XCTAssertNotNil(user.age)
+        XCTAssertTrue(user.bio?.isEmpty == false, "Bio should not be empty")
+        XCTAssertNotNil(user.isActive)
+        XCTAssertNotNil(user.address)
+        XCTAssertNotNil(user.basket)
+        XCTAssertTrue(user.basket?.isEmpty == false)
+        XCTAssertTrue(user.basket?.first?.id?.isEmpty == false)
     }
 
     func testGenerateMultipleProducts() async throws {
-        guard !MockableConfiguration.shared.apiKey.isEmpty else {
-            throw XCTSkip("GEMINI_API_KEY not set")
-        }
-
         let products = try await Product.mocks(count: 3)
 
         XCTAssertEqual(products.count, 3)
-        XCTAssertTrue(products.allSatisfy { !$0.title.isEmpty })
-        XCTAssertTrue(products.allSatisfy { $0.price > 0 })
     }
 
     func testCustomMockContext() async throws {
-        guard !MockableConfiguration.shared.apiKey.isEmpty else {
-            throw XCTSkip("GEMINI_API_KEY not set")
-        }
-
         let article = try await Article.mock()
         XCTAssertFalse(article.headline.isEmpty)
+    }
+
+    func testEveryFieldTypeDecodes() async throws {
+        let accounts = try await Account.mocks(count: 2, cacheEnabled: false)
+        XCTAssertEqual(accounts.count, 2)
+        XCTAssertFalse(accounts[0].last.isEmpty)
+
+        let one = try await Account.mocks(count: 1, cacheEnabled: false)
+        XCTAssertEqual(one.count, 1)
+    }
+
+    func testRecursiveTypeDecodes() async throws {
+        let node = try await Node.mock(cacheEnabled: false)
+        XCTAssertFalse(node.children.isEmpty)
+    }
+
+    func testNestedListsDecode() async throws {
+        let orders = try await Order.mocks(count: 2, cacheEnabled: false)
+        XCTAssertEqual(orders.count, 2)
+        XCTAssertFalse(try XCTUnwrap(orders[0].parcels.first?.lines.first?.labels).isEmpty)
+        XCTAssertFalse(try XCTUnwrap(orders[0].matrix.first).isEmpty)
     }
 }

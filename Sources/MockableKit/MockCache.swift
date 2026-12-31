@@ -3,9 +3,10 @@
 
 import Foundation
 
-/// Disk-backed cache for Gemini API responses.
+/// Disk-backed cache for LLM responses.
 /// Keyed by a deterministic hash of type name, schema, count, locale, and model.
 /// Cache entries never expire and persist across app launches.
+/// Every call can name another folder, which is how recordings are stored.
 internal actor MockCache {
 
     static let shared = MockCache()
@@ -17,22 +18,19 @@ internal actor MockCache {
         let caches = fileManager.urls(for: .cachesDirectory, in: .userDomainMask).first
         let dir = caches?.appendingPathComponent("MockableKit", isDirectory: true)
         cacheDirectory = dir
-
-        if let dir {
-            try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
-        }
     }
 
     // MARK: - Read / Write
 
-    func get(key: String) -> String? {
-        guard let url = cacheURL(for: key) else { return nil }
+    func get(key: String, in directory: URL? = nil) -> String? {
+        guard let url = cacheURL(for: key, in: directory) else { return nil }
         return try? String(contentsOf: url, encoding: .utf8)
     }
 
-    func set(key: String, value: String) {
-        guard let url = cacheURL(for: key) else { return }
-        try? value.write(to: url, atomically: true, encoding: .utf8)
+    func set(key: String, value: String, in directory: URL? = nil) throws {
+        guard let url = cacheURL(for: key, in: directory) else { return }
+        try fileManager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try value.write(to: url, atomically: true, encoding: .utf8)
     }
 
     // MARK: - Cache Invalidation
@@ -41,7 +39,6 @@ internal actor MockCache {
     func clear() {
         guard let dir = cacheDirectory else { return }
         try? fileManager.removeItem(at: dir)
-        try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
     }
 
     // MARK: - Key Generation
@@ -57,7 +54,7 @@ internal actor MockCache {
     ) -> String {
         // Sort fields so key is stable regardless of Mirror reflection order
         let schemaString = schema
-            .map { "\($0.name):\($0.typeName):\($0.isOptional)" }
+            .map(signature)
             .sorted()
             .joined(separator: "|")
         let raw = "\(typeName)|\(schemaString)|count=\(count)|locale=\(locale)|model=\(model)"
@@ -67,8 +64,15 @@ internal actor MockCache {
 
     // MARK: - Helpers
 
-    private func cacheURL(for key: String) -> URL? {
-        cacheDirectory?.appendingPathComponent("\(key).json")
+    /// Includes nested fields and enum values, so changing either one changes the key.
+    private static func signature(_ field: FieldDescriptor) -> String {
+        let nested = field.nestedFields.map(signature).sorted().joined(separator: ",")
+        let values = (field.element.first ?? field).allowedValues.map { "\($0)" }.joined(separator: ",")
+        return "\(field.name):\(field.typeName):\(field.isOptional){\(nested)}[\(values)]"
+    }
+
+    private func cacheURL(for key: String, in directory: URL?) -> URL? {
+        (directory ?? cacheDirectory)?.appendingPathComponent("\(key).json")
     }
 
     /// FNV-1a 64-bit hash — deterministic across runs, no crypto dependency needed.

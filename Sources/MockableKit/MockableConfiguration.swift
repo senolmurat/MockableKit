@@ -3,47 +3,77 @@
 
 import Foundation
 
-/// Configure MockableKit globally or per-call.
+/// Settings for MockableKit: which LLM to use and how to generate mocks.
 ///
-/// Set your API key once at app start:
+/// Set it once at app start:
 /// ```swift
-/// MockableConfiguration.shared.apiKey = "YOUR_GEMINI_API_KEY"
+/// MockableConfiguration.shared = MockableConfiguration(provider: .claude, apiKey: "YOUR_ANTHROPIC_API_KEY")
 /// ```
-/// Get your key at: https://aistudio.google.com/app/apikey
-public class MockableConfiguration {
+/// Or pass a different one to a single `mock(configuration:)` / `mocks(count:configuration:)` call.
+public struct MockableConfiguration: Equatable, Sendable {
 
-    /// The shared (default) configuration. Set this up once in your app/test target.
+    /// The configuration used when a call doesn't pass its own.
     public static var shared = MockableConfiguration()
 
-    /// Your Google Gemini API key.
-    /// Get one at: https://aistudio.google.com/app/apikey
-    public var apiKey: String = ""
+    /// The LLM service that `apiKey` belongs to.
+    public var provider: MockableProvider
 
-    /// The Gemini model to use for generating mock data.
-    /// Available models: "gemini-2.0-flash", "gemini-2.0-flash-lite", "gemini-1.5-pro"
-    public var model: String = "gemini-2.5-flash-lite"
+    /// The API key of `provider`. See `MockableProvider` for where to get one.
+    public var apiKey: String
 
-    /// Maximum tokens for the LLM response.
-    public var maxTokens: Int = 1024
+    /// The model that generates the data. Follows `provider.defaultModel` until you set it.
+    public var model: String {
+        get { customModel ?? provider.defaultModel }
+        set { customModel = newValue }
+    }
+    private var customModel: String?
+
+    /// Maximum tokens for the LLM response, including any thinking the model does first.
+    /// Raise it when a large `count` or deeply nested lists are cut off.
+    public var maxTokens: Int
 
     /// The locale hint sent to the LLM (e.g. "Turkish", "American English", "German").
     /// This affects generated names, addresses, phone numbers, etc.
-    public var locale: String = "English"
+    public var locale: String
 
     /// If true, prints the generated JSON to the console. Useful during development.
-    public var debugLogging: Bool = false
+    public var debugLogging: Bool
 
-    /// If true (default), successful Gemini responses are cached to disk and returned
-    /// on subsequent calls with the same type, schema, count, locale, and model —
-    /// without hitting the Gemini API again.
+    /// If true (default), successful responses are cached to disk and returned
+    /// on subsequent calls with the same type, schema, count, locale, and model,
+    /// without hitting the API again.
     /// Set to `false` to always request fresh data.
-    public var cacheEnabled: Bool = true
+    public var cacheEnabled: Bool
 
-    public init() {}
+    /// A folder in your project where responses are saved instead of the system cache.
+    /// Commit it, and tests get the same data on every machine without an API key.
+    /// The LLM is called only when a type, count, or locale has no saved response yet.
+    public var recordingsDirectory: URL?
+
+    /// - Parameter model: `nil` uses the provider's default model.
+    public init(
+        provider: MockableProvider = .gemini,
+        apiKey: String = "",
+        model: String? = nil,
+        maxTokens: Int = 8192,
+        locale: String = "English",
+        debugLogging: Bool = false,
+        cacheEnabled: Bool = true,
+        recordingsDirectory: URL? = nil
+    ) {
+        self.provider = provider
+        self.apiKey = apiKey
+        self.customModel = model
+        self.maxTokens = maxTokens
+        self.locale = locale
+        self.debugLogging = debugLogging
+        self.cacheEnabled = cacheEnabled
+        self.recordingsDirectory = recordingsDirectory
+    }
 
     // MARK: - Cache Management
 
-    /// Removes all cached mock responses from disk.
+    /// Removes all cached mock responses from disk. Leaves `recordingsDirectory` alone.
     /// Call this when you want to force fresh data on the next `mock()` / `mocks()` call.
     public static func clearCache() {
         Task {
